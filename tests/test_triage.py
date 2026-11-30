@@ -93,15 +93,57 @@ def test_linked_issues_that_couldnt_be_read_count_neither_way():
     assert (facts(linked_issues=[]).unlinked, facts(linked_issues=None).unlinked, facts(linked_issues=[3]).unlinked) == (True, False, False)
 
 
+WHEN = datetime(2026, 10, 1, tzinfo=timezone.utc)
+ON = parse_policy("track_record:\n  affects_triage: true\n")
+STRUCK = "merged PRs were later reverted or fixed."
+
+
+def record_of(count, struck, newest=False, author="dana"):
+    """`count` merged PRs, oldest first, `struck` of them struck: the oldest by default."""
+    prs = [MergedPR(n, f"{n:040x}", author, WHEN, f"PR {n}") for n in range(1, count + 1)]
+    hit = prs[-struck:] if newest and struck else prs[:struck]
+    return AuthorRecord(author, prs, [Strike(pr, "revert", f"c{pr.number}", "Revert") for pr in hit])
+
+
 def test_track_record_counts_only_when_the_policy_says_so():
-    when = datetime(2026, 10, 1, tzinfo=timezone.utc)
-    prs = [MergedPR(n, f"{n:040x}", "dana", when, f"PR {n}") for n in range(1, 5)]
-    record = AuthorRecord("dana", prs, [Strike(prs[0], "revert", "c1", "Revert"), Strike(prs[1], "follow-up", "c2", "Fix #2")])
-    bare = facts(body="", paths=["README.md"])
-    assert triage(bare, [], POLICY, record=record).key == "ready"
-    on = parse_policy("track_record:\n  affects_triage: true\n")
-    result = triage(bare, [], on, record=record)
-    assert "2 of the author's last 4 merged PRs were later reverted or fixed." in triage(facts(body="", linked_issues=[], paths=["README.md"]), [], on, record=record).reasons or result.key == "ready"
+    record = record_of(4, 2)
+    # The rule is off by default: the same record changes nothing.
+    assert triage(facts(body="", paths=["README.md"]), [], POLICY, record=record).key == "ready"
+    # Two struck out of the last four is a share of 0.5, and with two other low-effort
+    # signals the rule is what tips this PR into low effort.
+    low = facts(body="", linked_issues=[], paths=["README.md"])
+    result = triage(low, [], ON, record=record)
+    assert result.key == "low_effort"
+    assert "2 of the author's last 4 merged PRs were later reverted or fixed." in result.reasons
+
+
+def test_the_track_record_rule_wants_three_merged_prs():
+    # 2 struck out of a record of 2 is a share of 1.0, but the rule only speaks about a
+    # record of at least 3, so nothing is said here.
+    low = facts(body="", linked_issues=[], paths=["src/dates.py"])
+    result = triage(low, [], ON, record=record_of(2, 2))
+    assert result.key == "low_effort"
+    assert not any(STRUCK in reason for reason in result.reasons)
+
+
+def test_the_track_record_rule_reads_the_last_ten_merged_prs_only():
+    # 6 struck out of 13 is a share of 0.46, but the rule reads the last 10, where the
+    # share is 0.6. Reading the whole record would say nothing.
+    low = facts(body="", linked_issues=[], paths=["src/dates.py"])
+    result = triage(low, [], ON, record=record_of(13, 6, newest=True))
+    assert result.key == "low_effort"
+    assert "6 of the author's last 10 merged PRs were later reverted or fixed." in result.reasons
+    # And the other way round: strikes on the two oldest are outside the window, so a
+    # record of 12 with 2 struck says nothing even though both are in the record.
+    assert not any(STRUCK in reason for reason in triage(low, [], ON, record=record_of(12, 2)).reasons)
+
+
+def test_a_clean_track_record_is_evidence():
+    result = triage(facts(), [], ON, record=record_of(3, 0))
+    assert result.evidence == ["CI passes.", "Linked to #9.", "Changes tests.",
+                               "None of the author's last 3 merged PRs needed a revert or fix."]
+    # Below 3 merged PRs there is nothing to say either way.
+    assert not any("merged PRs" in line for line in triage(facts(), [], ON, record=record_of(2, 0)).evidence)
 
 
 def test_path_and_description_helpers():
