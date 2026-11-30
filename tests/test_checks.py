@@ -240,21 +240,6 @@ def test_part_of_a_file_is_read_as_code_throughout():
     assert rules(run(diff("tools/run.py", DOCSTRING[3:], context=DOCSTRING[:3]))) == ["code/eval", "code/shell"]
 
 
-def test_a_sibling_key_ends_the_run_block():
-    # The line that ends a `run: |` block is the first one indented no further
-    # than its `run:` key. Treating that line as script - `>=` instead of `>` -
-    # drags the keys under it into the block, and an expression in one of them
-    # is then reported as though it were in the script.
-    lines = [
-        "      - name: greet",
-        "        run: |",
-        "          echo start",
-        "        env:",
-        "          TITLE: ${{ github.event.issue.title }}",
-    ]
-    assert "workflow/script-injection" not in workflow_rules(lines)
-
-
 @pytest.mark.parametrize("lines", [
     ['# """', "eval(x)"],  # quotes in a comment open nothing
     ["q = '\"\"\"'", "eval(x)"],  # nor quotes inside another string
@@ -560,12 +545,12 @@ def test_untrusted_text_in_a_run_block_is_script_injection():
     assert [f.line_start for f in findings if f.rule == "workflow/script-injection"] == [5, 9]
 
 
-def test_a_blank_line_in_a_run_block_does_not_end_the_block():
+@pytest.mark.parametrize("blank", ["", "    "])
+def test_a_blank_line_in_a_run_block_does_not_end_the_block(blank):
     # A blank line inside a `run: |` block is part of the block, not the end of
-    # it, so the line under it is still script and still interpolation.
-    # `_script_lines` keeps a line whose text is empty for exactly this: drop
-    # that half of the condition and the line after the blank one goes
-    # unreported, while every other test here still passes.
+    # it, so the line under it is still script. Editors often leave spaces on a
+    # blank line, fewer than the block's indent, and YAML still reads that line
+    # as part of the block.
     lines = [
         "on: issues",
         "jobs:",
@@ -574,11 +559,26 @@ def test_a_blank_line_in_a_run_block_does_not_end_the_block():
         "    steps:",
         "      - run: |",
         "          echo start",
-        "",
+        blank,
         '          echo "${{ github.event.issue.title }}"',
     ]
     findings = run(diff(WORKFLOW, lines, new=True))
     assert [f.line_start for f in findings if f.rule == "workflow/script-injection"] == [9]
+
+
+def test_a_sibling_key_ends_the_run_block():
+    # A `run: |` block ends at the first non-blank line indented no further
+    # than its `run:` key. With `>=` instead of `>`, the `env:` key would count
+    # as script, and so would the expression under it on line 5.
+    lines = [
+        "      - name: greet",
+        "        run: |",
+        "          echo ${{ github.event.issue.title }}",
+        "        env:",
+        "          TITLE: ${{ github.event.issue.title }}",
+    ]
+    findings = run(diff(WORKFLOW, lines, new=True))
+    assert [f.line_start for f in findings if f.rule == "workflow/script-injection"] == [3]
 
 
 @pytest.mark.parametrize("lines", [
@@ -597,6 +597,22 @@ def test_a_run_block_whose_start_is_hidden_needs_the_full_file():
                 context=["          echo two", "          echo three", "          echo four"], start=6)
     assert "workflow/script-injection" not in rules(run(text))
     assert "workflow/script-injection" in rules(run(text, contents={WORKFLOW: full}))
+
+
+def test_a_gap_in_the_diff_ends_the_run_block():
+    # The first hunk opens a `run: |` block; the second is further down the
+    # file, under some other key. Its lines aren'''t script, however deeply
+    # they're indented, because the diff doesn't show where the block ended.
+    text = "\n".join([
+        f"diff --git a/{WORKFLOW} b/{WORKFLOW}", f"--- a/{WORKFLOW}", f"+++ b/{WORKFLOW}",
+        "@@ -4,2 +4,3 @@",
+        "       - run: |",
+        "           echo one",
+        "+          echo ${{ github.event.issue.body }}",
+        "@@ -20,0 +21,1 @@",
+        "+          title: ${{ github.event.issue.title }}",
+    ]) + "\n"
+    assert [f.line_start for f in run(text) if f.rule == "workflow/script-injection"] == [6]
 
 
 def test_self_hosted_runners_on_pull_requests_are_medium():
