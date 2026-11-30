@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -14,6 +15,18 @@ def date_header(offset: timedelta, zone: str) -> str:
     if zone == "GMT":
         return format_datetime(when, usegmt=True)
     return format_datetime(when).replace("+0000", "-0000")
+
+
+@pytest.fixture
+def not_utc(monkeypatch):
+    """A zone that isn't UTC, so reading a `-0000` date as local time fails."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is Unix only")
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
 
 def test_count_is_singular_only_for_one():
@@ -50,4 +63,17 @@ def test_a_date_ahead_is_the_wait_until_then(zone):
     # A `-0000` date parses to a datetime with no time zone, and comparing it
     # with an aware one raises TypeError rather than answering, so the zone has
     # to be assumed before the subtraction.
-    assert retry_after(date_header(timedelta(seconds=30), zone), 2.0) == pytest.approx(30, abs=2)
+    wait = retry_after(date_header(timedelta(seconds=30), zone), 2.0)
+    # `format_datetime` drops the fraction of a second, so the answer is
+    # anywhere in (29, 30]. The lower bound leaves the runner room to stall
+    # between the two clock reads without failing a test nothing is wrong with.
+    assert 25 <= wait <= 30
+
+
+def test_a_date_with_no_zone_is_utc_not_local_time(not_utc):
+    # On a machine whose zone is UTC - which includes most CI runners - a
+    # `-0000` date can't tell "assume UTC" from "assume local time", because
+    # the two agree there. Under another zone they don't: reading the naive
+    # date as local time puts it hours into the past, and the wait clamps to
+    # zero instead of answering.
+    assert 25 <= retry_after(date_header(timedelta(seconds=30), "-0000"), 2.0) <= 30
