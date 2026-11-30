@@ -545,6 +545,27 @@ def test_untrusted_text_in_a_run_block_is_script_injection():
     assert [f.line_start for f in findings if f.rule == "workflow/script-injection"] == [5, 9]
 
 
+def test_a_blank_line_in_a_run_block_does_not_end_the_block():
+    # A blank line inside a `run: |` block is part of the block, not the end of
+    # it, so the line under it is still script and still interpolation.
+    # `_script_lines` keeps a line whose text is empty for exactly this: drop
+    # that half of the condition and the line after the blank one goes
+    # unreported, while every other test here still passes.
+    lines = [
+        "on: issues",
+        "jobs:",
+        "  greet:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: |",
+        "          echo start",
+        "",
+        '          echo "${{ github.event.issue.title }}"',
+    ]
+    findings = run(diff(WORKFLOW, lines, new=True))
+    assert [f.line_start for f in findings if f.rule == "workflow/script-injection"] == [9]
+
+
 @pytest.mark.parametrize("lines", [
     ["      - env:", "          TITLE: ${{ github.event.issue.title }}", '        run: echo "$TITLE"'],
     ["      - run: echo ${{ github.event.pull_request.base.ref }}"],
