@@ -73,7 +73,7 @@ def test_a_date_ahead_is_the_wait_until_then(zone):
 def test_a_date_with_no_zone_is_utc_not_local_time(not_utc):
     # On a machine whose zone is UTC - which includes most CI runners - a
     # `-0000` date can't tell "assume UTC" from "assume local time", because
-    # the two agree there. Under another zone they don't: reading the naive
-    # date as local time puts it hours into the past, and the wait clamps to
-    # zero instead of answering.
+    # the two agree there. Under another zone they don't: read as Los Angeles
+    # time, the naive date is eight hours later, and the wait comes out at
+    # about eight hours instead of 30 seconds.
     assert 25 <= retry_after(date_header(timedelta(seconds=30), "-0000"), 2.0) <= 30
