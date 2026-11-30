@@ -107,11 +107,12 @@ def record_of(count, struck, newest=False, author="dana"):
 
 def test_track_record_counts_only_when_the_policy_says_so():
     record = record_of(4, 2)
-    # The rule is off by default: the same record changes nothing.
-    assert triage(facts(body="", paths=["README.md"]), [], POLICY, record=record).key == "ready"
+    low = facts(body="", linked_issues=[], paths=["README.md"])
+    # The rule is off by default: the same PR and record stay ready, since two
+    # low-effort signals aren't enough on their own.
+    assert triage(low, [], POLICY, record=record).key == "ready"
     # Two struck out of the last four is a share of 0.5, and with two other low-effort
     # signals the rule is what tips this PR into low effort.
-    low = facts(body="", linked_issues=[], paths=["README.md"])
     result = triage(low, [], ON, record=record)
     assert result.key == "low_effort"
     assert "2 of the author's last 4 merged PRs were later reverted or fixed." in result.reasons
@@ -124,6 +125,8 @@ def test_the_track_record_rule_wants_three_merged_prs():
     result = triage(low, [], ON, record=record_of(2, 2))
     assert result.key == "low_effort"
     assert not any(STRUCK in reason for reason in result.reasons)
+    # With a third merged PR the record is long enough, and 2 of 3 speaks.
+    assert "2 of the author's last 3 merged PRs were later reverted or fixed." in triage(low, [], ON, record=record_of(3, 2)).reasons
 
 
 def test_the_track_record_rule_reads_the_last_ten_merged_prs_only():
@@ -133,9 +136,10 @@ def test_the_track_record_rule_reads_the_last_ten_merged_prs_only():
     result = triage(low, [], ON, record=record_of(13, 6, newest=True))
     assert result.key == "low_effort"
     assert "6 of the author's last 10 merged PRs were later reverted or fixed." in result.reasons
-    # And the other way round: strikes on the two oldest are outside the window, so a
-    # record of 12 with 2 struck says nothing even though both are in the record.
-    assert not any(STRUCK in reason for reason in triage(low, [], ON, record=record_of(12, 2)).reasons)
+    # And the other way round: the 6 oldest of 12 are struck, but only 4 of them are in
+    # the last 10, a share of 0.4, so nothing is said. Counting the 2 outside the window
+    # would make it 6 of 10 (or 6 of 12 over the whole record), and the rule would speak.
+    assert not any(STRUCK in reason for reason in triage(low, [], ON, record=record_of(12, 6)).reasons)
 
 
 def test_a_clean_track_record_is_evidence():
@@ -144,6 +148,8 @@ def test_a_clean_track_record_is_evidence():
                                "None of the author's last 3 merged PRs needed a revert or fix."]
     # Below 3 merged PRs there is nothing to say either way.
     assert not any("merged PRs" in line for line in triage(facts(), [], ON, record=record_of(2, 0)).evidence)
+    # One strike and the record isn't clean, though it's too few for the rule to speak.
+    assert not any("needed a revert or fix" in line for line in triage(facts(), [], ON, record=record_of(4, 1)).evidence)
 
 
 def test_path_and_description_helpers():
