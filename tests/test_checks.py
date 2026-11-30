@@ -240,6 +240,21 @@ def test_part_of_a_file_is_read_as_code_throughout():
     assert rules(run(diff("tools/run.py", DOCSTRING[3:], context=DOCSTRING[:3]))) == ["code/eval", "code/shell"]
 
 
+def test_a_sibling_key_ends_the_run_block():
+    # The line that ends a `run: |` block is the first one indented no further
+    # than its `run:` key. Treating that line as script - `>=` instead of `>` -
+    # drags the keys under it into the block, and an expression in one of them
+    # is then reported as though it were in the script.
+    lines = [
+        "      - name: greet",
+        "        run: |",
+        "          echo start",
+        "        env:",
+        "          TITLE: ${{ github.event.issue.title }}",
+    ]
+    assert "workflow/script-injection" not in workflow_rules(lines)
+
+
 @pytest.mark.parametrize("lines", [
     ['# """', "eval(x)"],  # quotes in a comment open nothing
     ["q = '\"\"\"'", "eval(x)"],  # nor quotes inside another string
