@@ -281,6 +281,68 @@ def test_a_repeated_vague_finding_becomes_one():
     assert not vague or "The same applies to lines" in vague[0].detail
 
 
+PAY = """diff --git a/app/pay.py b/app/pay.py
+--- a/app/pay.py
++++ b/app/pay.py
+@@ -1,2 +1,6 @@
+ def total(items):
++    paid = [i for i in items if i.paid]
++    share = sum(i.amount for i in paid) / len(items)
++    refund = [i for i in items if i.refund]
++    rate = sum(i.amount for i in refund) / len(refund)
++    return share, rate
+"""
+
+
+def _divides(code, line, severity):
+    return {"file": "app/pay.py", "code": code, "line": line, "severity": severity, "category": "bug",
+            "title": "Division by zero", "detail": "An empty list divides by zero."}
+
+
+@pytest.mark.parametrize("critical_first", [False, True])
+def test_a_repeated_finding_keeps_its_most_severe_copy(critical_first):
+    # A milder second instance of the same bug mustn't demote the critical one, and the check with it.
+    from stratum_open.engine import default_conclusion
+
+    medium = _divides("share = sum(i.amount for i in paid) / len(items)", 3, "medium")
+    critical = _divides("rate = sum(i.amount for i in refund) / len(refund)", 5, "critical")
+    found = [critical, medium] if critical_first else [medium, critical]
+    result = review(title="t", description="d", files=parse_diff(PAY), policy=parse_policy(None), model=FakeModel(answer(findings=found)))
+    assert [(f.severity, f.line_start, f.anchored) for f in result.findings] == [("critical", 5, True)]
+    assert result.findings[0].detail == "An empty list divides by zero. The same applies to line 3."
+    assert default_conclusion(result.findings, result.complete) == "failure"
+
+
+def test_a_repeated_finding_keeps_its_anchored_copy():
+    # A copy whose code couldn't be placed has no line; it mustn't take the inline comment away from one that has.
+    high = _divides("rate = sum(i.amount for i in refund) / len(refund)", 5, "high")
+    unplaced = _divides("something the model paraphrased", None, "high")
+    result = review(title="t", description="d", files=parse_diff(PAY), policy=parse_policy(None), model=FakeModel(answer(findings=[high, unplaced])))
+    assert [(f.severity, f.line_start, f.anchored) for f in result.findings] == [("high", 5, True)]
+    assert result.findings[0].detail == "An empty list divides by zero."
+
+
+def test_a_repeated_finding_keeps_its_most_severe_copy_even_unplaced():
+    # Severity comes before anchoring: an anchored medium copy mustn't demote a critical one it can't place.
+    from stratum_open.engine import default_conclusion
+
+    medium = _divides("share = sum(i.amount for i in paid) / len(items)", 3, "medium")
+    critical = _divides("something the model paraphrased", None, "critical")
+    result = review(title="t", description="d", files=parse_diff(PAY), policy=parse_policy(None), model=FakeModel(answer(findings=[medium, critical])))
+    assert [(f.severity, f.line_start, f.anchored) for f in result.findings] == [("critical", None, False)]
+    assert result.findings[0].detail == "An empty list divides by zero. The same applies to line 3."
+    assert default_conclusion(result.findings, result.complete) == "failure"
+
+
+def test_a_repeated_finding_of_one_severity_keeps_its_earliest_copy():
+    # Unchanged: between equal copies, the earliest line is kept and the later ones are named.
+    first = _divides("share = sum(i.amount for i in paid) / len(items)", 3, "high")
+    second = _divides("rate = sum(i.amount for i in refund) / len(refund)", 5, "high")
+    result = review(title="t", description="d", files=parse_diff(PAY), policy=parse_policy(None), model=FakeModel(answer(findings=[second, first])))
+    assert [(f.severity, f.line_start) for f in result.findings] == [("high", 3)]
+    assert result.findings[0].detail == "An empty list divides by zero. The same applies to line 5."
+
+
 def test_narration_and_low_findings_are_not_shown_by_default():
     narrated = {"file": "app/users.py", "code": "return cur.fetchone()", "severity": "medium", "category": "maintainability",
                 "title": "New function", "detail": "A function was added."}
@@ -486,6 +548,22 @@ def test_verify_checks_a_finding_both_passes_reported_once():
     result = run(model, policy)
     assert [c.get("pass") for c in result.calls] == [None, "logic", "verify", "verify"]
     assert [f.title for f in result.findings] == ["SQL injection"]
+
+
+def test_a_repeated_finding_keeps_the_copy_both_passes_reported():
+    # Between equal copies, the one the logic pass agreed on is kept, not the earliest line.
+    first = _divides("share = sum(i.amount for i in paid) / len(items)", 3, "high")
+    second = _divides("rate = sum(i.amount for i in refund) / len(refund)", 5, "high")
+    result = review(title="t", description="d", files=parse_diff(PAY), policy=LOGIC,
+                    model=FakeModel(answer(findings=[first, second]), logic_answer(second)))
+    assert [(f.line_start, f.confidence) for f in result.findings] == [(5, 0.8)]
+    assert result.findings[0].detail == "An empty list divides by zero. The same applies to line 3."
+    # Confidence only breaks ties: a critical copy one pass reported still beats a high copy both did.
+    critical = _divides("share = sum(i.amount for i in paid) / len(items)", 3, "critical")
+    result = review(title="t", description="d", files=parse_diff(PAY), policy=LOGIC,
+                    model=FakeModel(answer(findings=[critical, second]), logic_answer(second)))
+    assert [(f.severity, f.line_start, f.confidence) for f in result.findings] == [("critical", 3, 0.6)]
+    assert result.findings[0].detail == "An empty list divides by zero. The same applies to line 5."
 
 
 def test_one_answer_per_chunk_unless_the_policy_asks_for_the_logic_pass():
