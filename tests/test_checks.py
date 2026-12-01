@@ -639,6 +639,129 @@ def test_workflow_comments_are_ignored():
     assert workflows.check(parse_diff(diff(WORKFLOW, ["# on: pull_request_target", "#  - uses: someone/x@v1"], new=True))) == []
 
 
+def test_a_comment_after_a_value_is_not_part_of_it():
+    # GitHub reads `contents: read  # was contents: write` as `read`, so the
+    # note mustn't be what decides whether the token can write.
+    lines = [
+        "on: pull_request",
+        "permissions:",
+        "  contents: read  # was contents: write",
+        "jobs:",
+        "  build:",
+        "    runs-on: ubuntu-latest  # was self-hosted",
+        "    steps:",
+        "      - run: echo hi",
+    ]
+    assert not [r for r in workflow_rules(lines) if r.startswith("workflow/")]
+
+
+def test_a_comment_after_a_checkout_ref_is_not_the_ref():
+    # `ref: main  # never github.event.pull_request.head.sha` checks out main,
+    # which the maintainers control, not the PR's own code.
+    lines = [
+        "on: pull_request_target",
+        "jobs:",
+        "  label:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "        with:",
+        "          ref: main  # never github.event.pull_request.head.sha",
+    ]
+    assert "workflow/pwn-request" not in workflow_rules(lines)
+
+
+def test_a_comment_after_a_trigger_is_not_a_trigger():
+    # `on: push  # not pull_request_target` runs on push only.
+    assert not [r for r in workflow_rules(["on: push  # not pull_request_target", "jobs:", "  b:", "    steps: [x]"])
+                if r.startswith("workflow/")]
+
+
+@pytest.mark.parametrize(("lines", "rule"), [
+    # In `${{ }}` a `#` is part of the expression, not the start of a comment.
+    # Cutting there dropped the head reference, and with it the reason to call
+    # this critical.
+    (["on: pull_request_target", "jobs:", "  label:", "    runs-on: ubuntu-latest", "    steps:",
+      "      - uses: actions/checkout@" + "a" * 40, "        with:",
+      "          ref: ${{ format('{0} #{1}', 'x', github.event.pull_request.head.sha) }}"],
+     "workflow/pwn-request"),
+    # A quoted scalar may hold a `#`; the value after it is still the value.
+    (["on: pull_request_target", "jobs:", "  label:", "    runs-on: ubuntu-latest", "    steps:",
+      "      - uses: actions/checkout@" + "a" * 40, "        with:",
+      '          ref: "pr #${{ github.event.number }}"'],
+     "workflow/pwn-request"),
+    (["on: pull_request", "jobs:", "  b:", '    runs-on: ["gpu #1", self-hosted]', "    steps:",
+      "      - run: echo hi"],
+     "workflow/self-hosted-pr"),
+    (["on: pull_request", 'permissions: { issues: "read #x", contents: write }',
+      "jobs:", "  b:", "    runs-on: ubuntu-latest", "    steps:", "      - run: echo hi"],
+     "workflow/write-permission"),
+    # `''` inside '...' is an escaped quote, so the scalar is still open here.
+    (["on: pull_request_target", "jobs:", "  label:", "    runs-on: ubuntu-latest", "    steps:",
+      "      - uses: actions/checkout@" + "a" * 40, "        with:",
+      "          ref: 'it''s # ${{ github.event.pull_request.head.sha }}'"],
+     "workflow/pwn-request"),
+    # A backslash escapes the next character, so this quote does not close either.
+    (["on: pull_request_target", "jobs:", "  label:", "    runs-on: ubuntu-latest", "    steps:",
+      "      - uses: actions/checkout@" + "a" * 40, "        with:",
+      '          ref: "say \\" # ${{ github.event.pull_request.head.sha }}"'],
+     "workflow/pwn-request"),
+])
+def test_a_hash_inside_quotes_or_an_expression_is_not_a_comment(lines, rule):
+    assert rule in workflow_rules(lines)
+
+
+def test_a_comment_line_inside_a_run_block_is_still_script():
+    # The line starts with `#`, but it sits inside `run: |`, so it is shell
+    # script and must not be skipped as a YAML comment: the expression in it is
+    # expanded before the shell ever sees the `#`.
+    lines = [
+        "on: pull_request", "jobs:", "  b:", "    runs-on: ubuntu-latest", "    steps:",
+        "      - run: |", "          # ${{ github.event.issue.title }}", "          echo hi",
+    ]
+    assert "workflow/script-injection" in workflow_rules(lines)
+
+
+def test_a_quoted_hash_in_a_script_line_is_not_stripped_either():
+    # `run:` lines are passed through untouched, so the `#` stays whether or not
+    # the scanner would have treated it as a comment.
+    lines = [
+        "on: pull_request", "jobs:", "  b:", "    runs-on: ubuntu-latest", "    steps:",
+        '      - run: echo "a #b" && echo ${{ github.event.issue.title }}',
+    ]
+    assert "workflow/script-injection" in workflow_rules(lines)
+
+
+def test_a_hash_without_a_space_keeps_the_value():
+    # YAML needs whitespace before a comment `#`, so this is one plain scalar
+    # that still names the head, not a value followed by a comment.
+    lines = [
+        "on: pull_request_target", "jobs:", "  label:", "    runs-on: ubuntu-latest", "    steps:",
+        "      - uses: actions/checkout@" + "a" * 40, "        with:",
+        "          ref: main#github.event.pull_request.head.sha",
+    ]
+    assert "workflow/pwn-request" in workflow_rules(lines)
+
+
+def test_an_apostrophe_is_not_an_opening_quote():
+    # `Bob's job` is a plain scalar. If the apostrophe opened a quote, the
+    # comment after it would be read as data and its head reference would count.
+    lines = [
+        "on: pull_request_target", "jobs:", "  label:", "    runs-on: ubuntu-latest", "    steps:",
+        "      - uses: actions/checkout@" + "a" * 40, "        with:",
+        "          ref: Bob's-branch  # not github.event.pull_request.head.sha",
+    ]
+    assert "workflow/pwn-request" not in workflow_rules(lines)
+
+
+def test_a_commented_out_permission_is_not_a_grant():
+    # The next two cover checks this test used to stand in for: its sample
+    # lines matched no rule, so deleting the skip it guards changed nothing.
+    findings = workflow_rules(["on: push", "jobs:", "  b:", "    steps:", "      - run: echo hi",
+                               "# permissions: write-all"])
+    assert "workflow/write-all" not in findings
+
+
 # ── coding-agent files and hidden characters ─────────────────────────────
 
 
